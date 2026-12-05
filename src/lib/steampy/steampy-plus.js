@@ -65,7 +65,7 @@ export function startSteamPyPlus({ ajaxHooker, elmGetter, jQuery }) {
   });
   const saleStartTime = createSteamPySaleStartTimeController();
 
-  installSteamPyAjaxHooks({ ajaxHooker, jQuery, onHotGames: rating.setHotGameData });
+  installSteamPyAjaxHooks({ ajaxHooker, onHotGames: rating.setHotGameData });
   libraryManager.registerMenus();
   filter.registerMenus();
   couponListing.registerMenus();
