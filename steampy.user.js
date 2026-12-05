@@ -3,7 +3,7 @@
 // @name:zh-CN         SteamPy Plus
 // @name:en            SteamPy Plus
 // @namespace          https://github.com/blue-bird1/scriptcat
-// @version            5.17.0
+// @version            5.18.0
 // @description        增强购买Steampy密钥的体验，增加筛选功能，支持在 CDKey 列表显示或隐藏已拥有游戏，支持手填支付满减条件筛选游戏本体并估算实付，支持合并排序下拉框（含实付价、成交均价、好评率），支持鼠标中键打开Steam页面。
 // @description:zh-CN  增强购买Steampy密钥的体验，增加筛选功能，支持在 CDKey 列表显示或隐藏已拥有游戏，支持手填支付满减条件筛选游戏本体并估算实付，支持合并排序下拉框（含实付价、成交均价、好评率），支持鼠标中键打开Steam页面。
 // @description:en     Enhance Steampy key purchasing with filters, a switch to show or hide games already owned on Steam, payment estimates for base games from manually entered discounts, a compact sort dropdown (payment price, average trade price, rating), and middle-click Steam pages.
@@ -37,7 +37,7 @@
   }
 
   // src/lib/steampy/steampy-plus-ajax-hooks.js
-  function installSteamPyAjaxHooks({ ajaxHooker: ajaxHooker2, jQuery, onHotGames }) {
+  function installSteamPyAjaxHooks({ ajaxHooker: ajaxHooker2, onHotGames }) {
     ajaxHooker2.hook((request) => {
       if (request.url.includes("/xboot/steamGame/keyHot")) {
         request.response = (response) => {
@@ -47,24 +47,6 @@
             response.responseText = JSON.stringify(data);
           } catch (error) {
             console.error("keyHot接口数据处理失败：", error);
-          }
-        };
-      } else if (request.url.includes("/xboot/steamGame/getOne")) {
-        request.response = (response) => {
-          try {
-            const data = JSON.parse(response.responseText);
-            if (data.code !== 200 || data.success !== true) {
-              console.log("getOne接口数据处理失败：", data);
-              return;
-            }
-            const target = jQuery(".market-content > .market-detail > div:nth-child(3)");
-            if (!target.find("[data-steam-py-plus-sales]").length) {
-              const historicalSales = data.result.keySales;
-              const historicalSalesText = historicalSales === void 0 || historicalSales === null || historicalSales === "" ? "暂无" : String(historicalSales);
-              target.append(`<div data-steam-py-plus-sales class="ht100 mt-50" style="flex-wrap: wrap;"><span class="f20-rem mt-20-rem ml-20-rem">历史销售数量 ${historicalSalesText}</span></div>`);
-            }
-          } catch (error) {
-            console.error("getOne接口数据处理失败：", error);
           }
         };
       }
@@ -3630,7 +3612,7 @@
       submitBatch
     });
     const saleStartTime = createSteamPySaleStartTimeController();
-    installSteamPyAjaxHooks({ ajaxHooker: ajaxHooker2, jQuery, onHotGames: rating.setHotGameData });
+    installSteamPyAjaxHooks({ ajaxHooker: ajaxHooker2, onHotGames: rating.setHotGameData });
     libraryManager.registerMenus();
     filter.registerMenus();
     couponListing.registerMenus();

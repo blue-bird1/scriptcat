@@ -8,7 +8,7 @@ Steam AppID、`steamApp` 记录 ID 和 `steamGame.id` 属于不同标识空间�
 
 已有样本中，AppID `1332010` 对应 `steamGame.id=544943379352391680`；`steamApp/getDetail` 返回的 `result.steamAppDetail.id=455666546174332928` 不是该详情链使用的商品 ID。
 
-详情接口为 `GET /xboot/steamGame/getOne?gameId=...`。历史销售数量在 `result.keySales`；`keyTxAmt` 和 `keyAveAmt` 是金额。数量字段缺失时，脚本显示“暂无”。
+详情接口为 `GET /xboot/steamGame/getOne?gameId=...`。公开接口不再返回总销量字段 `keyTx`。`result.keySales` 是当前挂单条数，与同商品 `listSale` 的 `result.totalElements` 同量级，不是历史销量。`keyTxAmt` 和 `keyAveAmt` 是金额。脚本不拦截该接口，也不在密钥市场商品详情页展示销量或挂单条数。
 
 ## 新版销售表
 
