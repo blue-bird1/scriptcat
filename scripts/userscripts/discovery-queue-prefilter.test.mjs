@@ -186,8 +186,16 @@ test("missing tag catalog uses Steam's CORS origin parameter and persists once",
   }
 });
 
-const INITIAL_QUEUE_URL =
-  "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1/?input_protobuf_encoded=EgJDTjAB&access_token=token";
+const QUEUE_ENDPOINT = "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1/";
+// Steam replays the same signed query parameters on every preview refetch, while
+// the protobuf payload differs per query. Each round below therefore carries its
+// own payload, so a next-batch request can only match the round it came from.
+const QUEUE_REQUEST_PROTOBUF = "EgJDTjAB"; // country_code = "CN", unknown field 6 = 1
+const QUEUE_REBUILD_PROTOBUF = "EgJDTjABGAE="; // the same fields with rebuild_queue = true
+const QUEUE_PREVIEW_PROTOBUF = "EgJVUw=="; // country_code = "US"
+const QUEUE_LATER_PROTOBUF = "EgJDTjAC"; // country_code = "CN", unknown field 6 = 2
+const QUEUE_LATER_REBUILD_PROTOBUF = "EgJDTjACGAE=";
+const QUEUE_ORIGIN = "https://store.steampowered.com";
 const DISCOVERY_QUEUE_DATA_REQUEST = {
   include_assets: true,
   include_trailers: true,
@@ -198,6 +206,14 @@ const DISCOVERY_QUEUE_DATA_REQUEST = {
   include_screenshots: true,
   include_reviews: true,
 };
+
+function createQueueUrl(protobuf = QUEUE_REQUEST_PROTOBUF) {
+  const url = new URL(QUEUE_ENDPOINT);
+  url.searchParams.set("input_protobuf_encoded", protobuf);
+  url.searchParams.set("access_token", "token");
+  url.searchParams.set("origin", QUEUE_ORIGIN);
+  return url.href;
+}
 
 function encodeQueueResponse(appIds, extraFields = []) {
   const payload = appIds.flatMap((appId) => {
@@ -218,6 +234,15 @@ function encodeQueueResponse(appIds, extraFields = []) {
   ]);
 }
 
+function createOctetStreamResponse(body) {
+  return new Response(body, {
+    headers: {
+      "content-length": String(body.length),
+      "content-type": "application/octet-stream",
+    },
+  });
+}
+
 function createDeferred() {
   let resolve;
   const promise = new Promise((resolvePromise) => {
@@ -226,22 +251,22 @@ function createDeferred() {
   return { promise, resolve };
 }
 
-async function runPrefilter({
-  beforeQueueSettles,
+// Drives one prefilter session through the calls Steam makes, in order:
+// queue fetches, then QueueMultipleAppRequests with a fresh copy of the cached
+// AppID list, plus dialog mount/unmount. Every delivery must end up as `expect`.
+async function runPrefilterSession({
   dialogPresent = true,
   ignoreResponses = new Map(),
-  queueBodies,
-  successfulIgnores = [],
   matchingAppIds = [],
+  queueBodies = [],
+  steps,
+  successfulIgnores = [],
 }) {
   const calls = [];
-  const responses = queueBodies.map((body) => new Response(body, {
-    headers: {
-      "content-length": String(body.length),
-      "content-type": "application/octet-stream",
-    },
-  }));
-  const initialResponse = responses[0];
+  const delivered = [];
+  const fetches = [];
+  const fixtures = queueBodies.map(createOctetStreamResponse);
+  const responses = [...fixtures];
   const originalGlobals = {
     document: globalThis.document,
     HTMLElement: globalThis.HTMLElement,
@@ -249,23 +274,32 @@ async function runPrefilter({
     localStorage: globalThis.localStorage,
     window: globalThis.window,
   };
-  const originalFetch = async (input, init) => {
+  globalThis.HTMLElement = class HTMLElement {};
+  const matched = new Set(matchingAppIds);
+  const modal = {
+    dialog: new globalThis.HTMLElement(),
+    mounted: dialogPresent,
+  };
+
+  const fixtureFetch = async (input, init) => {
     const url = String(input);
-    if (url.startsWith("https://api.steampowered.com/")) {
+    if (url.startsWith(QUEUE_ENDPOINT)) {
       const requestUrl = new URL(url);
       assert.equal(requestUrl.searchParams.get("access_token"), "token");
+      assert.equal(requestUrl.searchParams.get("origin"), QUEUE_ORIGIN);
       calls.push([
         "queue",
-        isDiscoveryQueueRebuildRequest(
-          requestUrl.searchParams.get("input_protobuf_encoded"),
-        ),
+        requestUrl.searchParams.get("input_protobuf_encoded"),
       ]);
       const response = responses.shift();
-      assert.ok(response, "unexpected extra queue rebuild");
+      assert.ok(response, `unexpected queue request ${url}`);
       return response;
     }
     assert.equal(url, "/recommended/ignorerecommendation");
     assert.equal(init?.method, "POST");
+    assert.equal(init.body.get("sessionid"), "session");
+    assert.equal(init.body.get("snr"), "1_4_4_");
+    assert.equal(init.body.get("ignore_reason"), "0");
     const appId = Number(init.body.get("appid"));
     calls.push(["ignore", appId]);
     if (ignoreResponses.has(appId)) {
@@ -279,12 +313,11 @@ async function runPrefilter({
         return { dataset: { config: JSON.stringify({ SNR: "1_4_4_" }) } };
       }
       if (selector.startsWith('[role="dialog"]')) {
-        return dialogPresent ? new globalThis.HTMLElement() : null;
+        return modal.mounted ? modal.dialog : null;
       }
       return null;
     },
   };
-  globalThis.HTMLElement = class HTMLElement {};
   globalThis.location = { href: "https://store.steampowered.com/" };
   globalThis.localStorage = {
     getItem() {
@@ -303,7 +336,7 @@ async function runPrefilter({
         return 1;
       },
     },
-    fetch: originalFetch,
+    fetch: fixtureFetch,
     g_sessionID: "session",
   };
 
@@ -313,7 +346,7 @@ async function runPrefilter({
       return {
         appId: numericAppId,
         success: 1,
-        isFree: matchingAppIds.includes(numericAppId),
+        isFree: matched.has(numericAppId),
       };
     },
     async prepareStoreItems(appIds, requiredLanguages) {
@@ -321,22 +354,45 @@ async function runPrefilter({
     },
   });
   try {
-    const response = await window.fetch(INITIAL_QUEUE_URL);
-    const body = new Uint8Array(await response.clone().arrayBuffer());
-    const appIds = decodeDiscoveryQueueAppIds(body);
-    const queueResult = window.StoreItemCache.QueueMultipleAppRequests(
-      appIds,
-      DISCOVERY_QUEUE_DATA_REQUEST,
-    );
-    await beforeQueueSettles?.({ appIds, calls, queueResult });
-    await queueResult;
-    return {
-      appIds,
-      body,
-      calls,
-      initialResponse,
-      response,
-    };
+    for (const step of steps) {
+      if (step.closeDialog) {
+        modal.mounted = false;
+        continue;
+      }
+      if (step.openDialog) {
+        modal.dialog = new globalThis.HTMLElement();
+        modal.mounted = true;
+        continue;
+      }
+      if (step.match) {
+        matched.clear();
+        for (const appId of step.match) {
+          matched.add(appId);
+        }
+        continue;
+      }
+      if (step.fetch) {
+        const response = await globalThis.window.fetch(
+          createQueueUrl(step.fetch.protobuf),
+        );
+        assert.equal(response.ok, true);
+        const body = new Uint8Array(await response.clone().arrayBuffer());
+        assert.deepEqual(decodeDiscoveryQueueAppIds(body), step.fetch.appIds);
+        fetches.push({ body, response });
+        continue;
+      }
+      const { appIds, beforeSettles, expect } = step.deliver;
+      const steamAppIds = [...appIds];
+      const pending = globalThis.window.StoreItemCache.QueueMultipleAppRequests(
+        steamAppIds,
+        DISCOVERY_QUEUE_DATA_REQUEST,
+      );
+      await beforeSettles?.({ pending, steamAppIds });
+      await pending;
+      assert.deepEqual(steamAppIds, expect);
+      delivered.push([...steamAppIds]);
+    }
+    return { calls, delivered, fetches, fixtures };
   } finally {
     stop();
     globalThis.document = originalGlobals.document;
@@ -349,54 +405,57 @@ async function runPrefilter({
 
 test("original protobuf response stays untouched while fully filtered batches rebuild", async () => {
   const initialBody = encodeQueueResponse([42]);
-  const result = await runPrefilter({
+  const result = await runPrefilterSession({
+    matchingAppIds: [42, 43],
     queueBodies: [
       initialBody,
       encodeQueueResponse([43]),
       encodeQueueResponse([44]),
     ],
+    steps: [
+      { fetch: { appIds: [42] } },
+      { deliver: { appIds: [42], expect: [44] } },
+    ],
     successfulIgnores: [42, 43],
-    matchingAppIds: [42, 43],
   });
-  assert.strictEqual(result.response, result.initialResponse);
-  assert.deepEqual(result.body, initialBody);
-  assert.deepEqual(result.appIds, [44]);
+  assert.strictEqual(result.fetches[0].response, result.fixtures[0]);
+  assert.deepEqual(result.fetches[0].body, initialBody);
+  assert.deepEqual(result.delivered, [[44]]);
   assert.deepEqual(result.calls, [
-    ["queue", false],
+    ["queue", QUEUE_REQUEST_PROTOBUF],
     ["store-items", [42]],
     ["prepare", [42], [6, 7]],
     ["ignore", 42],
-    ["queue", true],
+    ["queue", QUEUE_REBUILD_PROTOBUF],
     ["store-items", [43]],
     ["prepare", [43], [6, 7]],
     ["ignore", 43],
-    ["queue", true],
+    ["queue", QUEUE_REBUILD_PROTOBUF],
     ["store-items", [44]],
     ["prepare", [44], [6, 7]],
   ]);
 });
 
 test("rule matches are removed before delivery even when ignores fail", async () => {
-  const result = await runPrefilter({
-    queueBodies: [
-      Uint8Array.from([
-        0x12, 0x03, 0x75, 0x6e, 0x6b,
-        0x0a, 0x03, 0x2a, 0x2b, 0x2c,
-        0x28, 0x01,
-      ]),
-    ],
-    successfulIgnores: [42],
-    matchingAppIds: [42, 43],
-  });
-  assert.deepEqual(result.appIds, [44]);
-  assert.deepEqual([...result.body], [
+  const body = Uint8Array.from([
     0x12, 0x03, 0x75, 0x6e, 0x6b,
     0x0a, 0x03, 0x2a, 0x2b, 0x2c,
     0x28, 0x01,
   ]);
-  assert.strictEqual(result.response, result.initialResponse);
+  const result = await runPrefilterSession({
+    matchingAppIds: [42, 43],
+    queueBodies: [body],
+    steps: [
+      { fetch: { appIds: [42, 43, 44] } },
+      { deliver: { appIds: [42, 43, 44], expect: [44] } },
+    ],
+    successfulIgnores: [42],
+  });
+  assert.strictEqual(result.fetches[0].response, result.fixtures[0]);
+  assert.deepEqual([...result.fetches[0].body], [...body]);
+  assert.deepEqual(result.delivered, [[44]]);
   assert.deepEqual(result.calls, [
-    ["queue", false],
+    ["queue", QUEUE_REQUEST_PROTOBUF],
     ["store-items", [42, 43, 44]],
     ["prepare", [42, 43, 44], [6, 7]],
     ["ignore", 42],
@@ -406,33 +465,42 @@ test("rule matches are removed before delivery even when ignores fail", async ()
 
 test("retained apps are delivered without waiting for matched app ignores", async () => {
   const ignoreResponse = createDeferred();
-  const result = await runPrefilter({
-    beforeQueueSettles: async ({ appIds, queueResult }) => {
-      let timer;
-      try {
-        await Promise.race([
-          queueResult,
-          new Promise((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error("retained apps stayed blocked by ignore")),
-              100,
-            );
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-      assert.deepEqual(appIds, [44]);
-      ignoreResponse.resolve(Response.json({ success: 1 }));
-    },
+  const result = await runPrefilterSession({
     ignoreResponses: new Map([[42, ignoreResponse.promise]]),
     matchingAppIds: [42],
     queueBodies: [encodeQueueResponse([42, 44])],
+    steps: [
+      { fetch: { appIds: [42, 44] } },
+      {
+        deliver: {
+          appIds: [42, 44],
+          beforeSettles: async ({ pending, steamAppIds }) => {
+            let timer;
+            try {
+              await Promise.race([
+                pending,
+                new Promise((_, reject) => {
+                  timer = setTimeout(
+                    () => reject(new Error("retained apps stayed blocked by ignore")),
+                    100,
+                  );
+                }),
+              ]);
+            } finally {
+              clearTimeout(timer);
+            }
+            assert.deepEqual(steamAppIds, [44]);
+            ignoreResponse.resolve(Response.json({ success: 1 }));
+          },
+          expect: [44],
+        },
+      },
+    ],
   });
 
-  assert.deepEqual(result.appIds, [44]);
+  assert.deepEqual(result.delivered, [[44]]);
   assert.deepEqual(result.calls, [
-    ["queue", false],
+    ["queue", QUEUE_REQUEST_PROTOBUF],
     ["store-items", [42, 44]],
     ["prepare", [42, 44], [6, 7]],
     ["ignore", 42],
@@ -440,34 +508,135 @@ test("retained apps are delivered without waiting for matched app ignores", asyn
 });
 
 test("queue exhaustion delivers Steam's summary sentinel instead of an empty queue", async () => {
-  const result = await runPrefilter({
-    queueBodies: [encodeQueueResponse([42]), encodeQueueResponse([])],
-    successfulIgnores: [42],
+  const result = await runPrefilterSession({
     matchingAppIds: [42],
+    queueBodies: [encodeQueueResponse([42]), encodeQueueResponse([])],
+    steps: [
+      { fetch: { appIds: [42] } },
+      { deliver: { appIds: [42], expect: [1] } },
+    ],
+    successfulIgnores: [42],
   });
-  assert.deepEqual(result.appIds, [1]);
+  assert.deepEqual(result.delivered, [[1]]);
   assert.deepEqual(result.calls, [
-    ["queue", false],
+    ["queue", QUEUE_REQUEST_PROTOBUF],
     ["store-items", [42]],
     ["prepare", [42], [6, 7]],
     ["ignore", 42],
-    ["queue", true],
+    ["queue", QUEUE_REBUILD_PROTOBUF],
   ]);
 });
 
 test("background preview responses pass through without loading or ignoring", async () => {
   const body = encodeQueueResponse([42]);
-  const result = await runPrefilter({
+  const result = await runPrefilterSession({
     dialogPresent: false,
-    queueBodies: [body],
-    successfulIgnores: [42],
     matchingAppIds: [42],
+    queueBodies: [body],
+    steps: [
+      { fetch: { appIds: [42] } },
+      { deliver: { appIds: [42], expect: [42] } },
+    ],
+    successfulIgnores: [42],
   });
-  assert.deepEqual(result.appIds, [42]);
+  assert.strictEqual(result.fetches[0].response, result.fixtures[0]);
+  assert.deepEqual(result.fetches[0].body, body);
+  assert.deepEqual(result.delivered, [[42]]);
   assert.deepEqual(result.calls, [
-    ["queue", false],
+    ["queue", QUEUE_REQUEST_PROTOBUF],
     ["store-items", [42]],
   ]);
-  assert.deepEqual(result.body, body);
-  assert.strictEqual(result.response, result.initialResponse);
+});
+
+test("Steam Continue rounds keep prefiltering the same dialog across replayed preview requests", async () => {
+  const result = await runPrefilterSession({
+    matchingAppIds: [42, 44, 999, 46, 47],
+    queueBodies: [
+      encodeQueueResponse([42, 43]),
+      encodeQueueResponse([44, 45]),
+      encodeQueueResponse([46, 47]),
+      encodeQueueResponse([48]),
+    ],
+    steps: [
+      // Round 1: page load request, one rule match removed, the rest shown.
+      { fetch: { appIds: [42, 43], protobuf: QUEUE_REQUEST_PROTOBUF } },
+      { deliver: { appIds: [42, 43], expect: [43] } },
+      // Round 2: Continue only replays the active preview query, whose request
+      // carries a different signed payload, and hands over a fresh array copy.
+      { fetch: { appIds: [44, 45], protobuf: QUEUE_PREVIEW_PROTOBUF } },
+      { deliver: { appIds: [44, 45], expect: [45] } },
+      // Round 3: the whole batch matches, and Steam prefixes the currently
+      // shown queue item, so the next batch must be built from this round's
+      // request, not from round 1 or round 2.
+      { fetch: { appIds: [46, 47], protobuf: QUEUE_LATER_PROTOBUF } },
+      { deliver: { appIds: [999, 46, 47], expect: [48] } },
+    ],
+    successfulIgnores: [42, 44, 999, 46, 47],
+  });
+  assert.deepEqual(result.delivered, [[43], [45], [48]]);
+  assert.deepEqual(result.calls, [
+    ["queue", QUEUE_REQUEST_PROTOBUF],
+    ["store-items", [42, 43]],
+    ["prepare", [42, 43], [6, 7]],
+    ["ignore", 42],
+    ["queue", QUEUE_PREVIEW_PROTOBUF],
+    ["store-items", [44, 45]],
+    ["prepare", [44, 45], [6, 7]],
+    ["ignore", 44],
+    ["queue", QUEUE_LATER_PROTOBUF],
+    ["store-items", [999, 46, 47]],
+    ["prepare", [999, 46, 47], [6, 7]],
+    ["ignore", 999],
+    ["ignore", 46],
+    ["ignore", 47],
+    ["queue", QUEUE_LATER_REBUILD_PROTOBUF],
+    ["store-items", [48]],
+    ["prepare", [48], [6, 7]],
+  ]);
+});
+
+test("reopened dialog reuses Steam's cached AppIDs and the remembered queue template", async () => {
+  const result = await runPrefilterSession({
+    matchingAppIds: [42],
+    queueBodies: [
+      encodeQueueResponse([42, 43]),
+      encodeQueueResponse([44]),
+    ],
+    steps: [
+      { fetch: { appIds: [42, 43], protobuf: QUEUE_REQUEST_PROTOBUF } },
+      { deliver: { appIds: [42, 43], expect: [43] } },
+      { closeDialog: true },
+      { openDialog: true },
+      // Reopening serves Steam's cached queue: no queue request, and the array
+      // that was already filtered once arrives again as a new copy.
+      { deliver: { appIds: [42, 43], expect: [43] } },
+      // Refreshed store data now matches both cached items, so the replayed
+      // batch is dropped entirely and the next one needs the round 1 template.
+      { match: [42, 43] },
+      { deliver: { appIds: [42, 43], expect: [44] } },
+      // AppIDs this page never saw in a queue response stay with Steam as-is.
+      { match: [45, 46] },
+      { deliver: { appIds: [45, 46], expect: [45, 46] } },
+    ],
+    successfulIgnores: [42, 43],
+  });
+  assert.deepEqual(result.delivered, [[43], [43], [44], [45, 46]]);
+  assert.deepEqual(result.calls, [
+    ["queue", QUEUE_REQUEST_PROTOBUF],
+    ["store-items", [42, 43]],
+    ["prepare", [42, 43], [6, 7]],
+    ["ignore", 42],
+    ["store-items", [42, 43]],
+    ["prepare", [42, 43], [6, 7]],
+    ["ignore", 42],
+    ["store-items", [42, 43]],
+    ["prepare", [42, 43], [6, 7]],
+    ["ignore", 42],
+    ["ignore", 43],
+    ["queue", QUEUE_REBUILD_PROTOBUF],
+    ["store-items", [44]],
+    ["prepare", [44], [6, 7]],
+    ["store-items", [45, 46]],
+    ["prepare", [45, 46], [6, 7]],
+  ]);
 });

@@ -7,7 +7,6 @@ import { createDiscoveryQueueRuleEngine } from "./discovery-queue-rules.js";
 
 const DISCOVERY_QUEUE_URL =
   "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1";
-const PERMIT_DURATION_MS = 10_000;
 const PREFILTER_CONCURRENCY = 4;
 const DISCOVERY_QUEUE_SUMMARY_APP_ID = 1;
 const POLL_INTERVAL_MS = 50;
@@ -320,8 +319,8 @@ export function startDiscoveryQueuePrefilter({
     return () => {};
   }
 
-  const permits = new Map();
-  const deliveredDialogs = new WeakSet();
+  const queueTemplates = new Map();
+  const deliveredBatches = new WeakSet();
   const ruleEngine = createDiscoveryQueueRuleEngine({ getStoreItem });
   const originalFetch = window.fetch;
   let stopped = false;
@@ -331,26 +330,21 @@ export function startDiscoveryQueuePrefilter({
   let originalQueueMultiple;
   let queueMultipleWrapper;
 
-  function grantPermit(appIds, request, args, receiver) {
+  function rememberQueueTemplate(appIds, request, args, receiver) {
     const key = appIdKey(appIds);
     if (key !== undefined && appIds.length > 0) {
-      permits.set(key, {
-        args,
-        expiresAt: Date.now() + PERMIT_DURATION_MS,
-        receiver,
-        request,
-      });
+      queueTemplates.set(key, { args, key, receiver, request });
     }
   }
 
-  function takePermit(appIds) {
+  function findQueueTemplate(appIds) {
     const key = appIdKey(appIds);
-    if (key === undefined) {
-      return undefined;
+    const direct = key === undefined ? undefined : queueTemplates.get(key);
+    if (direct || appIds.length < 2) {
+      return direct;
     }
-    const permit = permits.get(key);
-    permits.delete(key);
-    return permit?.expiresAt >= Date.now() ? permit : undefined;
+    const prefixedKey = appIdKey(appIds.slice(1));
+    return prefixedKey === undefined ? undefined : queueTemplates.get(prefixedKey);
   }
 
   async function ignoreApp(appId) {
@@ -449,12 +443,16 @@ export function startDiscoveryQueuePrefilter({
     const retainedAppIds = appIds.filter((_, index) => matches[index] !== true);
     const matchedAppIds = appIds.filter((_, index) => matches[index] === true);
     reporter?.finishBatch(retainedAppIds, matchedAppIds);
-    const ignoreCompletion = runWithConcurrency(matchedAppIds, async (appId) => {
-      const succeeded = await ignoreApp(appId);
-      reporter?.recordIgnore(appId, succeeded);
-      return succeeded;
-    });
-    return { ignoreCompletion, retainedAppIds };
+    return {
+      retainedAppIds,
+      startIgnores() {
+        return runWithConcurrency(matchedAppIds, async (appId) => {
+          const succeeded = await ignoreApp(appId);
+          reporter?.recordIgnore(appId, succeeded);
+          return succeeded;
+        });
+      },
+    };
   }
 
   function replaceAppIds(target, replacement) {
@@ -462,7 +460,7 @@ export function startDiscoveryQueuePrefilter({
   }
 
   async function loadNextVisibleBatch(
-    permit,
+    template,
     dataRequest,
     queueReceiver,
     config,
@@ -470,7 +468,7 @@ export function startDiscoveryQueuePrefilter({
     seenBatches,
     reporter,
   ) {
-    let fetchArgs = createRebuildFetchArgs(permit.args, permit.request);
+    let fetchArgs = createRebuildFetchArgs(template.args, template.request);
     if (!fetchArgs) {
       console.warn("[Steam 探索队列] 无法构造下一批队列请求，改为展示队列结束页");
       return [DISCOVERY_QUEUE_SUMMARY_APP_ID];
@@ -480,7 +478,7 @@ export function startDiscoveryQueuePrefilter({
       reporter?.beginNextRound();
       let response;
       try {
-        response = await Reflect.apply(originalFetch, permit.receiver, fetchArgs);
+        response = await Reflect.apply(originalFetch, template.receiver, fetchArgs);
       } catch (error) {
         console.error("[Steam 探索队列] 请求下一批探索队列失败，改为展示队列结束页", error);
         return [DISCOVERY_QUEUE_SUMMARY_APP_ID];
@@ -535,10 +533,11 @@ export function startDiscoveryQueuePrefilter({
         console.info("[Steam 探索队列] 页面状态已变化，停止继续换批并保留 Steam 当前队列");
         return appIds;
       }
+      const ignoreCompletion = filteredBatch.startIgnores();
       if (filteredBatch.retainedAppIds.length > 0) {
         return filteredBatch.retainedAppIds;
       }
-      await filteredBatch.ignoreCompletion;
+      await ignoreCompletion;
     }
     console.info(
       stopped
@@ -568,7 +567,7 @@ export function startDiscoveryQueuePrefilter({
       try {
         const appIds = decodeDiscoveryQueueAppIds(await response.clone().arrayBuffer());
         if (!stopped && appIds) {
-          grantPermit(appIds, request, args, receiver);
+          rememberQueueTemplate(appIds, request, args, receiver);
         }
       } catch (error) {
         console.error("[Steam 探索队列] 无法解析 Steam 返回的探索队列，保留原始响应", error);
@@ -590,22 +589,17 @@ export function startDiscoveryQueuePrefilter({
       queueMultipleWrapper = function wrappedQueueMultiple(appIds, ...args) {
         const result = Reflect.apply(originalQueueMultiple, this, [appIds, ...args]);
         const snapshot = Array.isArray(appIds) ? [...appIds] : undefined;
-        const expectedKey = snapshot && appIdKey(snapshot);
         const dialog = getDiscoveryQueueDialog();
         if (
-          expectedKey === undefined ||
+          !snapshot ||
+          appIdKey(snapshot) === undefined ||
           snapshot.length === 0 ||
           !dialog ||
-          !isDiscoveryQueueDataRequest(args[0])
+          !isDiscoveryQueueDataRequest(args[0]) ||
+          deliveredBatches.has(appIds)
         ) {
           return result;
         }
-
-        const permit = takePermit(snapshot);
-        if (deliveredDialogs.has(dialog) && !permit?.request.queueRequest.rebuild) {
-          return result;
-        }
-        deliveredDialogs.add(dialog);
 
         let config;
         try {
@@ -617,7 +611,9 @@ export function startDiscoveryQueuePrefilter({
         if (config?.enabled !== true || !hasActiveRules(config)) {
           return result;
         }
+        deliveredBatches.add(appIds);
 
+        const template = findQueueTemplate(snapshot);
         const currentGeneration = generation;
         const queueReceiver = this;
         const reporter = createPrefilterReporter();
@@ -632,27 +628,30 @@ export function startDiscoveryQueuePrefilter({
           if (!filteredBatch || stopped || currentGeneration !== generation) {
             return value;
           }
-          if (filteredBatch.retainedAppIds.length > 0) {
+          const hasRetained = filteredBatch.retainedAppIds.length > 0;
+          if (!hasRetained && !template) {
+            console.warn(
+              "[Steam 探索队列] 未观察到该批队列的原始请求，无法获取下一批，保留 Steam 原生队列",
+            );
+            return value;
+          }
+          const ignoreCompletion = filteredBatch.startIgnores();
+          if (hasRetained) {
             replaceAppIds(appIds, filteredBatch.retainedAppIds);
             return value;
           }
-          await filteredBatch.ignoreCompletion;
+          await ignoreCompletion;
           if (stopped || currentGeneration !== generation) {
             console.info("[Steam 探索队列] 页面状态已变化，停止换批并保留 Steam 当前队列");
             return value;
           }
-          if (!permit) {
-            console.warn("[Steam 探索队列] 缺少可复用的队列请求，无法获取下一批，改为展示队列结束页");
-            replaceAppIds(appIds, [DISCOVERY_QUEUE_SUMMARY_APP_ID]);
-            return value;
-          }
           const nextAppIds = await loadNextVisibleBatch(
-            permit,
+            template,
             args[0],
             queueReceiver,
             config,
             currentGeneration,
-            new Set([expectedKey]),
+            new Set([template.key]),
             reporter,
           );
           replaceAppIds(appIds, nextAppIds);
@@ -673,7 +672,7 @@ export function startDiscoveryQueuePrefilter({
     }
     stopped = true;
     generation += 1;
-    permits.clear();
+    queueTemplates.clear();
     clearTimeout(pollTimer);
     ruleEngine.clear();
     if (window.fetch === wrappedFetch) {

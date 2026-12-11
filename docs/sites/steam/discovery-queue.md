@@ -10,9 +10,11 @@
 
 `IStoreService/GetDiscoveryQueue` 提供 AppID，`IStoreBrowseService/GetItems` 提供 `StoreItem`。脚本克隆队列响应读取 AppID，将原始响应对象与字节交还 Steam，不改写网络响应。首页预览不触发忽略操作。
 
-`QueueMultipleAppRequests` 完成后，脚本按响应顺序读取同一 `StoreItem` 缓存并评估规则。命中项通过 `POST /recommended/ignorerecommendation` 写入忽略列表；只有 HTTP 状态与响应成功标记均确认后，才从交付 React 的页面局部 AppID 数组移除该项。
+`QueueMultipleAppRequests` 完成后，脚本按响应顺序读取同一 `StoreItem` 缓存并评估规则。命中项从交付 React 的页面局部 AppID 数组移除，并并行通过 `POST /recommended/ignorerecommendation` 写入忽略列表；保留项不等待忽略完成即交付，忽略失败记录日志并计入进度报告。
 
-整批均成功忽略时，脚本沿用原请求的认证参数，以 `rebuild_queue=true` 请求后续批次。服务端不再返回 AppID 时，交付当前 Steam React 队列使用的 summary 哨兵，避免原生空队列索引越界。
+脚本按标准队列响应的有序原始 AppIDs 记录请求模板。Steam 每轮传入新复制的数组；首轮数组可在队首多一个 `includeAppID`，脚本按去掉该前置项后的序列匹配模板。同一数组对象只处理一次，不依据对话框身份或请求的 `rebuild_queue` 标记判轮。
+
+整批命中且存在该批模板时，脚本沿用该批标准请求的全部参数，只把 `rebuild_queue` 置 1 请求后续批次；服务端不再返回 AppID 时，交付当前 Steam React 队列使用的 summary 哨兵，避免原生空队列索引越界。整批命中但没有该批模板（Steam 直接复用原生缓存且本页未观察到该批请求）时，脚本不写忽略、不改交付数组，保留 Steam 原生队列。模板不设过期时间，页面停止时清空。
 
 预筛选不调用 `SkipDiscoveryQueueItem` 或 impression 接口，因此未渲染项目不产生浏览记录。解析、缓存、规则评估或忽略写入失败时，项目保留并交给 Steam 原生流程。
 
