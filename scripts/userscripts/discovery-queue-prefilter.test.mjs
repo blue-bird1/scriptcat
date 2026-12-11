@@ -187,9 +187,9 @@ test("missing tag catalog uses Steam's CORS origin parameter and persists once",
 });
 
 const QUEUE_ENDPOINT = "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1/";
-// Steam replays the same signed query parameters on every preview refetch, while
-// the protobuf payload differs per query. Each round below therefore carries its
-// own payload, so a next-batch request can only match the round it came from.
+// Steam keeps the queue query parameters stable while the protobuf payload can
+// differ per query. Each round below carries its own payload, so a next-batch
+// request can only reuse the template of the round it came from.
 const QUEUE_REQUEST_PROTOBUF = "EgJDTjAB"; // country_code = "CN", unknown field 6 = 1
 const QUEUE_REBUILD_PROTOBUF = "EgJDTjABGAE="; // the same fields with rebuild_queue = true
 const QUEUE_PREVIEW_PROTOBUF = "EgJVUw=="; // country_code = "US"
@@ -550,7 +550,7 @@ test("background preview responses pass through without loading or ignoring", as
 
 test("Steam Continue rounds keep prefiltering the same dialog across replayed preview requests", async () => {
   const result = await runPrefilterSession({
-    matchingAppIds: [42, 44, 999, 46, 47],
+    matchingAppIds: [42, 44, 46, 47],
     queueBodies: [
       encodeQueueResponse([42, 43]),
       encodeQueueResponse([44, 45]),
@@ -562,16 +562,15 @@ test("Steam Continue rounds keep prefiltering the same dialog across replayed pr
       { fetch: { appIds: [42, 43], protobuf: QUEUE_REQUEST_PROTOBUF } },
       { deliver: { appIds: [42, 43], expect: [43] } },
       // Round 2: Continue only replays the active preview query, whose request
-      // carries a different signed payload, and hands over a fresh array copy.
+      // carries a different protobuf payload, and hands over a fresh array copy.
       { fetch: { appIds: [44, 45], protobuf: QUEUE_PREVIEW_PROTOBUF } },
       { deliver: { appIds: [44, 45], expect: [45] } },
-      // Round 3: the whole batch matches, and Steam prefixes the currently
-      // shown queue item, so the next batch must be built from this round's
-      // request, not from round 1 or round 2.
+      // Round 3: the whole batch matches, so the next batch must be built from
+      // this round's request, not from round 1 or round 2.
       { fetch: { appIds: [46, 47], protobuf: QUEUE_LATER_PROTOBUF } },
-      { deliver: { appIds: [999, 46, 47], expect: [48] } },
+      { deliver: { appIds: [46, 47], expect: [48] } },
     ],
-    successfulIgnores: [42, 44, 999, 46, 47],
+    successfulIgnores: [42, 44, 46, 47],
   });
   assert.deepEqual(result.delivered, [[43], [45], [48]]);
   assert.deepEqual(result.calls, [
@@ -584,9 +583,8 @@ test("Steam Continue rounds keep prefiltering the same dialog across replayed pr
     ["prepare", [44, 45], [6, 7]],
     ["ignore", 44],
     ["queue", QUEUE_LATER_PROTOBUF],
-    ["store-items", [999, 46, 47]],
-    ["prepare", [999, 46, 47], [6, 7]],
-    ["ignore", 999],
+    ["store-items", [46, 47]],
+    ["prepare", [46, 47], [6, 7]],
     ["ignore", 46],
     ["ignore", 47],
     ["queue", QUEUE_LATER_REBUILD_PROTOBUF],
@@ -607,30 +605,27 @@ test("reopened dialog reuses Steam's cached AppIDs and the remembered queue temp
       { deliver: { appIds: [42, 43], expect: [43] } },
       { closeDialog: true },
       { openDialog: true },
-      // Reopening serves Steam's cached queue: no queue request, and the array
-      // that was already filtered once arrives again as a new copy.
-      { deliver: { appIds: [42, 43], expect: [43] } },
-      // Refreshed store data now matches both cached items, so the replayed
-      // batch is dropped entirely and the next one needs the round 1 template.
-      { match: [42, 43] },
-      { deliver: { appIds: [42, 43], expect: [44] } },
+      // Reopening renders Steam's cached queue without any queue request. Its
+      // first render prefixes the shown queue item, and refreshed store data
+      // now matches everything, so the next batch needs the cached batch
+      // template rather than a fresh permit.
+      { match: [999, 42, 43] },
+      { deliver: { appIds: [999, 42, 43], expect: [44] } },
       // AppIDs this page never saw in a queue response stay with Steam as-is.
       { match: [45, 46] },
       { deliver: { appIds: [45, 46], expect: [45, 46] } },
     ],
-    successfulIgnores: [42, 43],
+    successfulIgnores: [999, 42, 43],
   });
-  assert.deepEqual(result.delivered, [[43], [43], [44], [45, 46]]);
+  assert.deepEqual(result.delivered, [[43], [44], [45, 46]]);
   assert.deepEqual(result.calls, [
     ["queue", QUEUE_REQUEST_PROTOBUF],
     ["store-items", [42, 43]],
     ["prepare", [42, 43], [6, 7]],
     ["ignore", 42],
-    ["store-items", [42, 43]],
-    ["prepare", [42, 43], [6, 7]],
-    ["ignore", 42],
-    ["store-items", [42, 43]],
-    ["prepare", [42, 43], [6, 7]],
+    ["store-items", [999, 42, 43]],
+    ["prepare", [999, 42, 43], [6, 7]],
+    ["ignore", 999],
     ["ignore", 42],
     ["ignore", 43],
     ["queue", QUEUE_REBUILD_PROTOBUF],
