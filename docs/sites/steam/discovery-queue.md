@@ -8,7 +8,7 @@
 
 ## React 预筛选
 
-`IStoreService/GetDiscoveryQueue` 提供 AppID，`IStoreBrowseService/GetItems` 提供 `StoreItem`。脚本克隆队列响应读取 AppID，将原始响应对象与字节交还 Steam，不改写网络响应。首页预览不触发忽略操作。
+`IStoreService/GetDiscoveryQueue` 提供 AppID，`IStoreBrowseService/GetItems` 提供 `StoreItem`。React 队列从同源 `/um/Store/GetDiscoveryQueue/` 发起同一 protobuf 查询，两种路由都以 `input_protobuf_encoded` 传参，脚本同样识别。脚本克隆队列响应读取 AppID，将原始响应对象与字节交还 Steam，不改写网络响应。首页预览不触发忽略操作。
 
 `QueueMultipleAppRequests` 完成后，脚本按响应顺序读取同一 `StoreItem` 缓存并评估规则。命中项从交付 React 的页面局部 AppID 数组移除，并并行通过 `POST /recommended/ignorerecommendation` 写入忽略列表；保留项不等待忽略完成即交付。进度报告只统计 Steam 确认成功的忽略请求，其余忽略失败单独记录控制台日志。
 

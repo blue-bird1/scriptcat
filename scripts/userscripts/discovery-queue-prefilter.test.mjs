@@ -186,7 +186,6 @@ test("missing tag catalog uses Steam's CORS origin parameter and persists once",
   }
 });
 
-const QUEUE_ENDPOINT = "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1/";
 // Steam keeps the queue query parameters stable while the protobuf payload can
 // differ per query. Each round below carries its own payload, so a next-batch
 // request can only reuse the template of the round it came from.
@@ -196,6 +195,34 @@ const QUEUE_PREVIEW_PROTOBUF = "EgJVUw=="; // country_code = "US"
 const QUEUE_LATER_PROTOBUF = "EgJDTjAC"; // country_code = "CN", unknown field 6 = 2
 const QUEUE_LATER_REBUILD_PROTOBUF = "EgJDTjACGAE=";
 const QUEUE_ORIGIN = "https://store.steampowered.com";
+// Steam serves the queue from a CORS API host and from its own storefront
+// route. The storefront route takes a relative path and same-origin credentials.
+const QUEUE_TRANSPORTS = {
+  api: {
+    credentials: undefined,
+    createUrl(protobuf) {
+      const url = new URL("https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1/");
+      url.searchParams.set("input_protobuf_encoded", protobuf);
+      url.searchParams.set("access_token", "token");
+      url.searchParams.set("origin", QUEUE_ORIGIN);
+      return url.href;
+    },
+    init: undefined,
+    params: { access_token: "token", origin: QUEUE_ORIGIN },
+    pathname: "/IStoreService/GetDiscoveryQueue/v1/",
+  },
+  store: {
+    credentials: "same-origin",
+    createUrl(protobuf) {
+      const url = new URL("/um/Store/GetDiscoveryQueue/", QUEUE_ORIGIN);
+      url.searchParams.set("input_protobuf_encoded", protobuf);
+      return `${url.pathname}${url.search}`;
+    },
+    init: { credentials: "same-origin" },
+    params: {},
+    pathname: "/um/Store/GetDiscoveryQueue/",
+  },
+};
 const DISCOVERY_QUEUE_DATA_REQUEST = {
   include_assets: true,
   include_trailers: true,
@@ -206,14 +233,6 @@ const DISCOVERY_QUEUE_DATA_REQUEST = {
   include_screenshots: true,
   include_reviews: true,
 };
-
-function createQueueUrl(protobuf = QUEUE_REQUEST_PROTOBUF) {
-  const url = new URL(QUEUE_ENDPOINT);
-  url.searchParams.set("input_protobuf_encoded", protobuf);
-  url.searchParams.set("access_token", "token");
-  url.searchParams.set("origin", QUEUE_ORIGIN);
-  return url.href;
-}
 
 function encodeQueueResponse(appIds, extraFields = []) {
   const payload = appIds.flatMap((appId) => {
@@ -261,10 +280,12 @@ async function runPrefilterSession({
   queueBodies = [],
   steps,
   successfulIgnores = [],
+  transport = QUEUE_TRANSPORTS.api,
 }) {
   const calls = [];
   const delivered = [];
   const fetches = [];
+  const queueRequests = [];
   const fixtures = queueBodies.map(createOctetStreamResponse);
   const responses = [...fixtures];
   const originalGlobals = {
@@ -282,19 +303,25 @@ async function runPrefilterSession({
   };
 
   const fixtureFetch = async (input, init) => {
-    const url = String(input);
-    if (url.startsWith(QUEUE_ENDPOINT)) {
-      const requestUrl = new URL(url);
-      assert.equal(requestUrl.searchParams.get("access_token"), "token");
-      assert.equal(requestUrl.searchParams.get("origin"), QUEUE_ORIGIN);
-      calls.push([
-        "queue",
-        requestUrl.searchParams.get("input_protobuf_encoded"),
-      ]);
+    const requestUrl = new URL(String(input), QUEUE_ORIGIN);
+    if (requestUrl.pathname === transport.pathname) {
+      const encoded = requestUrl.searchParams.get("input_protobuf_encoded");
+      assert.deepEqual(
+        Object.fromEntries(requestUrl.searchParams),
+        { input_protobuf_encoded: encoded, ...transport.params },
+      );
+      assert.equal(init?.credentials, transport.credentials);
+      queueRequests.push({
+        credentials: init?.credentials,
+        encoded,
+        pathname: requestUrl.pathname,
+      });
+      calls.push(["queue", encoded]);
       const response = responses.shift();
-      assert.ok(response, `unexpected queue request ${url}`);
+      assert.ok(response, `unexpected queue request ${input}`);
       return response;
     }
+    const url = String(input);
     assert.equal(url, "/recommended/ignorerecommendation");
     assert.equal(init?.method, "POST");
     assert.equal(init.body.get("sessionid"), "session");
@@ -373,7 +400,8 @@ async function runPrefilterSession({
       }
       if (step.fetch) {
         const response = await globalThis.window.fetch(
-          createQueueUrl(step.fetch.protobuf),
+          transport.createUrl(step.fetch.protobuf ?? QUEUE_REQUEST_PROTOBUF),
+          transport.init,
         );
         assert.equal(response.ok, true);
         const body = new Uint8Array(await response.clone().arrayBuffer());
@@ -392,7 +420,7 @@ async function runPrefilterSession({
       assert.deepEqual(steamAppIds, expect);
       delivered.push([...steamAppIds]);
     }
-    return { calls, delivered, fetches, fixtures };
+    return { calls, delivered, fetches, fixtures, queueRequests };
   } finally {
     stop();
     globalThis.document = originalGlobals.document;
@@ -549,48 +577,61 @@ test("background preview responses pass through without loading or ignoring", as
 });
 
 test("Steam Continue rounds keep prefiltering the same dialog across replayed preview requests", async () => {
-  const result = await runPrefilterSession({
-    matchingAppIds: [42, 44, 46, 47],
-    queueBodies: [
-      encodeQueueResponse([42, 43]),
-      encodeQueueResponse([44, 45]),
-      encodeQueueResponse([46, 47]),
-      encodeQueueResponse([48]),
-    ],
-    steps: [
-      // Round 1: page load request, one rule match removed, the rest shown.
-      { fetch: { appIds: [42, 43], protobuf: QUEUE_REQUEST_PROTOBUF } },
-      { deliver: { appIds: [42, 43], expect: [43] } },
-      // Round 2: Continue only replays the active preview query, whose request
-      // carries a different protobuf payload, and hands over a fresh array copy.
-      { fetch: { appIds: [44, 45], protobuf: QUEUE_PREVIEW_PROTOBUF } },
-      { deliver: { appIds: [44, 45], expect: [45] } },
-      // Round 3: the whole batch matches, so the next batch must be built from
-      // this round's request, not from round 1 or round 2.
-      { fetch: { appIds: [46, 47], protobuf: QUEUE_LATER_PROTOBUF } },
-      { deliver: { appIds: [46, 47], expect: [48] } },
-    ],
-    successfulIgnores: [42, 44, 46, 47],
-  });
-  assert.deepEqual(result.delivered, [[43], [45], [48]]);
-  assert.deepEqual(result.calls, [
-    ["queue", QUEUE_REQUEST_PROTOBUF],
-    ["store-items", [42, 43]],
-    ["prepare", [42, 43], [6, 7]],
-    ["ignore", 42],
-    ["queue", QUEUE_PREVIEW_PROTOBUF],
-    ["store-items", [44, 45]],
-    ["prepare", [44, 45], [6, 7]],
-    ["ignore", 44],
-    ["queue", QUEUE_LATER_PROTOBUF],
-    ["store-items", [46, 47]],
-    ["prepare", [46, 47], [6, 7]],
-    ["ignore", 46],
-    ["ignore", 47],
-    ["queue", QUEUE_LATER_REBUILD_PROTOBUF],
-    ["store-items", [48]],
-    ["prepare", [48], [6, 7]],
-  ]);
+  for (const transport of Object.values(QUEUE_TRANSPORTS)) {
+    const result = await runPrefilterSession({
+      transport,
+      matchingAppIds: [42, 44, 46, 47],
+      queueBodies: [
+        encodeQueueResponse([42, 43]),
+        encodeQueueResponse([44, 45]),
+        encodeQueueResponse([46, 47]),
+        encodeQueueResponse([48]),
+      ],
+      steps: [
+        // Round 1: page load request, one rule match removed, the rest shown.
+        { fetch: { appIds: [42, 43], protobuf: QUEUE_REQUEST_PROTOBUF } },
+        { deliver: { appIds: [42, 43], expect: [43] } },
+        // Round 2: Continue only replays the active preview query, whose request
+        // carries a different protobuf payload, and hands over a fresh array copy.
+        { fetch: { appIds: [44, 45], protobuf: QUEUE_PREVIEW_PROTOBUF } },
+        { deliver: { appIds: [44, 45], expect: [45] } },
+        // Round 3: the whole batch matches, so the next batch must be built from
+        // this round's request, not from round 1 or round 2.
+        { fetch: { appIds: [46, 47], protobuf: QUEUE_LATER_PROTOBUF } },
+        { deliver: { appIds: [46, 47], expect: [48] } },
+      ],
+      successfulIgnores: [42, 44, 46, 47],
+    });
+    assert.deepEqual(result.delivered, [[43], [45], [48]]);
+    assert.deepEqual(result.queueRequests, [
+      QUEUE_REQUEST_PROTOBUF,
+      QUEUE_PREVIEW_PROTOBUF,
+      QUEUE_LATER_PROTOBUF,
+      QUEUE_LATER_REBUILD_PROTOBUF,
+    ].map((encoded) => ({
+      credentials: transport.credentials,
+      encoded,
+      pathname: transport.pathname,
+    })));
+    assert.deepEqual(result.calls, [
+      ["queue", QUEUE_REQUEST_PROTOBUF],
+      ["store-items", [42, 43]],
+      ["prepare", [42, 43], [6, 7]],
+      ["ignore", 42],
+      ["queue", QUEUE_PREVIEW_PROTOBUF],
+      ["store-items", [44, 45]],
+      ["prepare", [44, 45], [6, 7]],
+      ["ignore", 44],
+      ["queue", QUEUE_LATER_PROTOBUF],
+      ["store-items", [46, 47]],
+      ["prepare", [46, 47], [6, 7]],
+      ["ignore", 46],
+      ["ignore", 47],
+      ["queue", QUEUE_LATER_REBUILD_PROTOBUF],
+      ["store-items", [48]],
+      ["prepare", [48], [6, 7]],
+    ]);
+  }
 });
 
 test("reopened dialog reuses Steam's cached AppIDs and the remembered queue template", async () => {

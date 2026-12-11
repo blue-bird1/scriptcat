@@ -5,8 +5,10 @@ import {
 } from "./discovery-queue-progress.js";
 import { createDiscoveryQueueRuleEngine } from "./discovery-queue-rules.js";
 
-const DISCOVERY_QUEUE_URL =
-  "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1";
+const DISCOVERY_QUEUE_ROUTES = new Set([
+  "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1",
+  "https://store.steampowered.com/um/Store/GetDiscoveryQueue",
+]);
 const PREFILTER_CONCURRENCY = 4;
 const DISCOVERY_QUEUE_SUMMARY_APP_ID = 1;
 const POLL_INTERVAL_MS = 50;
@@ -220,7 +222,7 @@ function getFetchRequest(input, init) {
   try {
     const url = new URL(request?.url ?? String(input), location.href);
     const pathname = url.pathname.replace(/\/+$/, "");
-    if (`${url.origin}${pathname}` !== DISCOVERY_QUEUE_URL) {
+    if (!DISCOVERY_QUEUE_ROUTES.has(`${url.origin}${pathname}`)) {
       return undefined;
     }
     const encoded = url.searchParams.get("input_protobuf_encoded");

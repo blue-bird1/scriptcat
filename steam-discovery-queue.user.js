@@ -2,7 +2,7 @@
 // @name               Steam Discovery Queue Auto Next
 // @name:zh-CN         Steam 探索队列自动下一项
 // @namespace          https://github.com/blue-bird1/scriptcat
-// @version            0.3.25
+// @version            0.3.26
 // @description        自动筛选 Steam 探索队列，并在愿望单成功或点击忽略后进入下一项
 // @description:zh-CN  自动筛选 Steam 探索队列，并在愿望单成功或点击忽略后进入下一项
 // @description:en     Filter the Steam discovery queue and advance after a wishlist success or an ignore click
@@ -1612,7 +1612,10 @@
   }
 
   // src/lib/steam/discovery-queue-prefilter.js
-  var DISCOVERY_QUEUE_URL = "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1";
+  var DISCOVERY_QUEUE_ROUTES = /* @__PURE__ */ new Set([
+    "https://api.steampowered.com/IStoreService/GetDiscoveryQueue/v1",
+    "https://store.steampowered.com/um/Store/GetDiscoveryQueue"
+  ]);
   var PREFILTER_CONCURRENCY = 4;
   var DISCOVERY_QUEUE_SUMMARY_APP_ID = 1;
   var POLL_INTERVAL_MS = 50;
@@ -1800,7 +1803,7 @@
     try {
       const url = new URL(request?.url ?? String(input), location.href);
       const pathname = url.pathname.replace(/\/+$/, "");
-      if (`${url.origin}${pathname}` !== DISCOVERY_QUEUE_URL) {
+      if (!DISCOVERY_QUEUE_ROUTES.has(`${url.origin}${pathname}`)) {
         return void 0;
       }
       const encoded = url.searchParams.get("input_protobuf_encoded");
