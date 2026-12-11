@@ -21,12 +21,14 @@
 | 数据 | 读取顺序与约束 |
 | --- | --- |
 | DLC | `GetAppType() === 4`；缺失时补 `include_basic_info`，仍未知时读取同源 `appdetails.type` |
-| 价格、免费状态、发行日期、评论 | 优先队列数据；评论口径跟随 Steam 当前评测偏好；详情与评论分别回退到同源 `appdetails`、`appreviews` |
+| 价格、免费状态、发行日期、评论 | 优先队列数据；评论取自 `GetFilteredReviewSummary` 或 `GetUnfilteredReviewSummary`，由 `GDynamicStore.s_preferences.review_score_preference` 选择；价格、免费状态、发行日期回退到同源 `appdetails`，评论回退到 `IUserReviewsService/GetAppReviews/v1/` |
 | 标签 | 按原顺序映射 `LocalizedTagNames2_<language>`；目录缺失时只请求一次 `IStoreService/GetTagList` 并写回 |
 | 语言 | `GetAllLanguagesWithSomeSupport()`；所选中文语言可由含 Han 字符的短描述满足；同批其他缺失值通过一次 `QueueMultipleAppRequests({include_supported_languages: true})` 补齐 |
 | 个人资料功能限制 | 最后串行请求 `IPlayerService/GetAchievementsProgress/v1/`，按 AppID 缓存；收到 429 后本页停止该检查，未知结果不命中 |
 
 缓存字段缺失时先使用 `QueueAppRequest`。预筛选不可用时，对已渲染卡片执行后置筛选，未知项目保持可见。
+
+评论回退以 `input_json` 传递 `appid`、`languages: ["all"]`、`purchase_type: 0`（仅 Steam 购买）和 `num_per_page: 1`。评分汇总只在首页返回，`response.query_summary` 缺失时评论数据视为未知，不记为 0。回退口径固定为仅 Steam 购买，与队列数据的评测偏好口径可能不同。响应 `Content-Type` 不是 `application/json` 时（例如错误页）评论数据视为未知。
 
 ## React 后置动作
 

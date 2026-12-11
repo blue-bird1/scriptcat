@@ -64,8 +64,23 @@ function parseEnglishDate(value) {
     .padStart(2, "0")}`;
 }
 
+const REVIEWS_ENDPOINT =
+  "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/";
+const REVIEWS_PURCHASE_TYPE_STEAM = 0;
+
+function getReviewsUrl(appId) {
+  // 评分汇总随首页返回；num_per_page 取最小值，避免下载整套评论。
+  const inputJson = JSON.stringify({
+    appid: Number(appId),
+    languages: ["all"],
+    purchase_type: REVIEWS_PURCHASE_TYPE_STEAM,
+    num_per_page: 1,
+  });
+  return `${REVIEWS_ENDPOINT}?input_json=${encodeURIComponent(inputJson)}`;
+}
+
 function parseReviews(payload) {
-  const summary = payload?.query_summary;
+  const summary = payload?.response?.query_summary;
   if (
     !isNonNegativeInteger(summary?.total_positive) ||
     !isNonNegativeInteger(summary?.total_negative) ||
@@ -229,12 +244,23 @@ function parseStoreItem(storeItem, appId) {
   return result;
 }
 
+function isJsonResponse(response) {
+  const contentType = response.headers.get("content-type") ?? "";
+  return contentType.split(";")[0].trim().toLowerCase() === "application/json";
+}
+
 async function loadJson(url) {
   try {
     const response = await fetch(url);
     if (!response.ok) {
       console.error(
         `[Steam 探索队列] 读取筛选数据失败：${url} 返回 HTTP ${response.status} ${response.statusText}`.trim(),
+      );
+      return undefined;
+    }
+    if (!isJsonResponse(response)) {
+      console.error(
+        `[Steam 探索队列] 读取筛选数据失败：${url} 返回非 JSON 响应（Content-Type: ${response.headers.get("content-type") ?? "缺失"}）`,
       );
       return undefined;
     }
@@ -356,7 +382,7 @@ export function createDiscoveryQueueRuleEngine({ getStoreItem } = {}) {
         (needsPositiveRate && storeItem.positiveRate === undefined) ||
         (needsReviewCount && storeItem.reviewCount === undefined);
       const reviewsPromise = missingStoreItemReviews
-        ? loadCached(reviewsCache, appId, `/appreviews/${appId}?json=1&language=all&purchase_type=steam&num_per_page=0`).then(parseReviews)
+        ? loadCached(reviewsCache, appId, getReviewsUrl(appId)).then(parseReviews)
         : Promise.resolve({});
       const missingStoreItemData =
         (needsPrice && storeItem.price === undefined) ||

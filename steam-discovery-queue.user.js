@@ -2,7 +2,7 @@
 // @name               Steam Discovery Queue Auto Next
 // @name:zh-CN         Steam 探索队列自动下一项
 // @namespace          https://github.com/blue-bird1/scriptcat
-// @version            0.3.23
+// @version            0.3.24
 // @description        自动筛选 Steam 探索队列，并在愿望单成功或点击忽略后进入下一项
 // @description:zh-CN  自动筛选 Steam 探索队列，并在愿望单成功或点击忽略后进入下一项
 // @description:en     Filter the Steam discovery queue and advance after a wishlist success or an ignore click
@@ -952,8 +952,19 @@
     }
     return `${year.toString().padStart(4, "0")}-${(month + 1).toString().padStart(2, "0")}-${day.toString().padStart(2, "0")}`;
   }
+  var REVIEWS_ENDPOINT = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/";
+  var REVIEWS_PURCHASE_TYPE_STEAM = 0;
+  function getReviewsUrl(appId) {
+    const inputJson = JSON.stringify({
+      appid: Number(appId),
+      languages: ["all"],
+      purchase_type: REVIEWS_PURCHASE_TYPE_STEAM,
+      num_per_page: 1
+    });
+    return `${REVIEWS_ENDPOINT}?input_json=${encodeURIComponent(inputJson)}`;
+  }
   function parseReviews(payload) {
-    const summary = payload?.query_summary;
+    const summary = payload?.response?.query_summary;
     if (!isNonNegativeInteger(summary?.total_positive) || !isNonNegativeInteger(summary?.total_negative) || !isNonNegativeInteger(summary?.total_reviews)) {
       return {};
     }
@@ -1077,12 +1088,22 @@
     }
     return result;
   }
+  function isJsonResponse(response) {
+    const contentType = response.headers.get("content-type") ?? "";
+    return contentType.split(";")[0].trim().toLowerCase() === "application/json";
+  }
   async function loadJson(url) {
     try {
       const response = await fetch(url);
       if (!response.ok) {
         console.error(
           `[Steam 探索队列] 读取筛选数据失败：${url} 返回 HTTP ${response.status} ${response.statusText}`.trim()
+        );
+        return void 0;
+      }
+      if (!isJsonResponse(response)) {
+        console.error(
+          `[Steam 探索队列] 读取筛选数据失败：${url} 返回非 JSON 响应（Content-Type: ${response.headers.get("content-type") ?? "缺失"}）`
         );
         return void 0;
       }
@@ -1175,7 +1196,7 @@
           requiredLanguages
         }) : {};
         const missingStoreItemReviews = needsPositiveRate && storeItem.positiveRate === void 0 || needsReviewCount && storeItem.reviewCount === void 0;
-        const reviewsPromise = missingStoreItemReviews ? loadCached(reviewsCache, appId, `/appreviews/${appId}?json=1&language=all&purchase_type=steam&num_per_page=0`).then(parseReviews) : Promise.resolve({});
+        const reviewsPromise = missingStoreItemReviews ? loadCached(reviewsCache, appId, getReviewsUrl(appId)).then(parseReviews) : Promise.resolve({});
         const missingStoreItemData = needsPrice && storeItem.price === void 0 || needsDiscount && storeItem.discount === void 0 || needsReleaseDate && storeItem.releaseDate === void 0 || needsFreeStatus && storeItem.isFree === void 0 || needsDlc && storeItem.isDlc === void 0;
         const detailsPromise = missingStoreItemData ? loadCached(detailsCache, appId, `/api/appdetails?appids=${appId}&l=english`).then((payload) => parseDetails(payload, appId)) : Promise.resolve({});
         const [reviews, details] = await Promise.all([reviewsPromise, detailsPromise]);
