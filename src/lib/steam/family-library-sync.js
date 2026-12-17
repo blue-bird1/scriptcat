@@ -12,7 +12,26 @@ export function createFamilyLibrarySync({ readFamilyGames, readStoreState, creat
     const pending = selectedGames.filter(({ appId }) => eligible.has(appId));
     const skipped = selectedGames.length - pending.length;
     const result = { skipped, confirmed: 0, failures: [], unverified: 0, verificationError: "" };
-    if (!pending.length) return result;
+    const confirmedAppIds = [];
+    const unexpectedReadbacks = [];
+    const unconfirmedAppIds = [];
+
+    function complete(error) {
+      const event = "[Steam Family Library Sync] Batch completed";
+      const details = {
+        timestamp: new Date().toISOString(),
+        confirmedAppIds,
+        unexpectedReadbacks,
+        unconfirmedAppIds,
+        skipped,
+      };
+      if (error) console.error(event, details, error);
+      else if (unexpectedReadbacks.length) console.warn(event, details);
+      else console.info(event, details);
+      return result;
+    }
+
+    if (!pending.length) return complete();
 
     const ignore = createIgnoreWriter();
     const attempts = [];
@@ -34,21 +53,24 @@ export function createFamilyLibrarySync({ readFamilyGames, readStoreState, creat
     try {
       ({ ignored } = await readStoreState());
     } catch (error) {
-      console.error("[Steam Family Library Sync] Ignore verification failed", error);
       result.verificationError = error.message;
       result.unverified = attempts.length;
       result.failures = attempts.filter(({ writeError }) => writeError).map(({ game, writeError }) => ({ game, message: writeError }));
-      return result;
+      for (const { game } of attempts) unconfirmedAppIds.push(game.appId);
+      return complete(error);
     }
 
     for (const { game, writeError } of attempts) {
-      if (ignored.get(game.appId) === PLAYED_ELSEWHERE_REASON) {
-        result.confirmed += 1;
+      const actualReason = ignored.get(game.appId) ?? null;
+      if (actualReason === PLAYED_ELSEWHERE_REASON) {
+        confirmedAppIds.push(game.appId);
       } else {
+        unexpectedReadbacks.push({ appId: game.appId, actualReason });
         result.failures.push({ game, message: writeError ?? "Steam 未读回「已在其他平台游玩」" });
       }
     }
-    return result;
+    result.confirmed = confirmedAppIds.length;
+    return complete();
   }
 
   return { preview: readEligibleGames, sync };

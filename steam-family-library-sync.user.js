@@ -2,7 +2,7 @@
 // @name               Steam Family Library Sync
 // @name:zh-CN         Steam 家庭库同步
 // @namespace          https://github.com/blue-bird1/scriptcat
-// @version            1.0.0
+// @version            1.0.1
 // @description        Preview shared Steam Family games and ignore selected titles as played on another platform
 // @description:zh-CN  预览 Steam 家庭库共享游戏，将勾选的游戏忽略为「已在其他平台游玩」
 // @author             blue-bird1
@@ -97,7 +97,11 @@
     for (const { field, wire, value } of readFields(view)) {
       if (field === 1 && wire === VARINT) appId = Number(value);
       else if (field === 2 && wire === FIXED64) owners.push(value);
-      else if (field === 6 && wire === BYTES) name = textDecoder.decode(value);
+      else if (field === 2 && wire === BYTES) {
+        for (let offset = 0; offset < value.byteLength; offset += 8) {
+          owners.push(value.getBigUint64(offset, true));
+        }
+      } else if (field === 6 && wire === BYTES) name = textDecoder.decode(value);
       else if (field === 10 && wire === VARINT) excludeReason = value;
     }
     return { appId, name, excludeReason, owners };
@@ -327,7 +331,24 @@
       const pending = selectedGames.filter(({ appId }) => eligible.has(appId));
       const skipped = selectedGames.length - pending.length;
       const result = { skipped, confirmed: 0, failures: [], unverified: 0, verificationError: "" };
-      if (!pending.length) return result;
+      const confirmedAppIds = [];
+      const unexpectedReadbacks = [];
+      const unconfirmedAppIds = [];
+      function complete(error) {
+        const event = "[Steam Family Library Sync] Batch completed";
+        const details = {
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          confirmedAppIds,
+          unexpectedReadbacks,
+          unconfirmedAppIds,
+          skipped
+        };
+        if (error) console.error(event, details, error);
+        else if (unexpectedReadbacks.length) console.warn(event, details);
+        else console.info(event, details);
+        return result;
+      }
+      if (!pending.length) return complete();
       const ignore = createIgnoreWriter2();
       const attempts = [];
       onProgress({ processed: skipped });
@@ -347,20 +368,23 @@
       try {
         ({ ignored } = await readStoreState2());
       } catch (error) {
-        console.error("[Steam Family Library Sync] Ignore verification failed", error);
         result.verificationError = error.message;
         result.unverified = attempts.length;
         result.failures = attempts.filter(({ writeError }) => writeError).map(({ game, writeError }) => ({ game, message: writeError }));
-        return result;
+        for (const { game } of attempts) unconfirmedAppIds.push(game.appId);
+        return complete(error);
       }
       for (const { game, writeError } of attempts) {
-        if (ignored.get(game.appId) === PLAYED_ELSEWHERE_REASON) {
-          result.confirmed += 1;
+        const actualReason = ignored.get(game.appId) ?? null;
+        if (actualReason === PLAYED_ELSEWHERE_REASON) {
+          confirmedAppIds.push(game.appId);
         } else {
+          unexpectedReadbacks.push({ appId: game.appId, actualReason });
           result.failures.push({ game, message: writeError ?? "Steam 未读回「已在其他平台游玩」" });
         }
       }
-      return result;
+      result.confirmed = confirmedAppIds.length;
+      return complete();
     }
     return { preview: readEligibleGames, sync };
   }

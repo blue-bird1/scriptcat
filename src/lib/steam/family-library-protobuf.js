@@ -83,7 +83,11 @@ function decodeSharedApp(view) {
   for (const { field, wire, value } of readFields(view)) {
     if (field === 1 && wire === VARINT) appId = Number(value);
     else if (field === 2 && wire === FIXED64) owners.push(value);
-    else if (field === 6 && wire === BYTES) name = textDecoder.decode(value);
+    else if (field === 2 && wire === BYTES) {
+      for (let offset = 0; offset < value.byteLength; offset += 8) {
+        owners.push(value.getBigUint64(offset, true));
+      }
+    } else if (field === 6 && wire === BYTES) name = textDecoder.decode(value);
     else if (field === 10 && wire === VARINT) excludeReason = value;
   }
   return { appId, name, excludeReason, owners };
