@@ -49,6 +49,7 @@ export function* readFields(view) {
         break;
       }
       case FIXED32:
+        value = view.getUint32(offset, true);
         offset += 4;
         break;
       default:

@@ -2,7 +2,7 @@
 // @name               Steam Family Library Sync
 // @name:zh-CN         Steam 家庭库同步
 // @namespace          https://github.com/blue-bird1/scriptcat
-// @version            1.0.2
+// @version            1.0.3
 // @description        Preview shared Steam Family games and ignore selected titles as played on another platform
 // @description:zh-CN  预览 Steam 家庭库共享游戏，将勾选的游戏忽略为「已在其他平台游玩」
 // @author             blue-bird1
@@ -66,6 +66,7 @@
           break;
         }
         case FIXED32:
+          value = view.getUint32(offset, true);
           offset += 4;
           break;
         default:
@@ -228,7 +229,7 @@
     if (success === STORE_ITEM_ACCESS_DENIED && !visible) {
       return { group: countryRestricted ? "countryRestricted" : "hidden" };
     }
-    return { group: "unknown", message: `Steam 返回的商店状态未识别（success=${success ?? "缺失"}，visible=${visible}）` };
+    return { group: "unknown", message: `Steam 返回的商店状态未识别（success=${success ?? "缺失"}，visible=${visible}，countryRestricted=${countryRestricted}）` };
   }
   async function readStoreVisibility(appIds) {
     const language = readPageConfig("config")?.LANGUAGE;
@@ -456,10 +457,9 @@
     async function sync(selectedGames, onProgress) {
       const eligible = new Set((await readEligibleGames()).map(({ appId }) => appId));
       const selectedEligible = selectedGames.filter(({ appId }) => eligible.has(appId));
-      const skipped = selectedGames.length - selectedEligible.length;
       const { visible: pending, ...withheld } = await classifyGames(selectedEligible);
       const notAttempted = selectedGames.length - pending.length;
-      const result = { skipped, withheld, confirmed: 0, failures: [], unverified: 0, verificationError: "" };
+      const result = { skipped: notAttempted, withheld, confirmed: 0, failures: [], unverified: 0, verificationError: "" };
       const confirmedAppIds = [];
       const unexpectedReadbacks = [];
       const unconfirmedAppIds = [];
@@ -470,7 +470,7 @@
           confirmedAppIds,
           unexpectedReadbacks,
           unconfirmedAppIds,
-          skipped,
+          skipped: notAttempted,
           countryRestrictedAppIds: withheld.countryRestricted.map(({ appId }) => appId),
           hiddenAppIds: withheld.hidden.map(({ appId }) => appId),
           unknownVisibility: withheld.unknown.map(({ appId, message }) => ({ appId, message }))

@@ -25,10 +25,9 @@ export function createFamilyLibrarySync({ readFamilyGames, readStoreState, readS
   async function sync(selectedGames, onProgress) {
     const eligible = new Set((await readEligibleGames()).map(({ appId }) => appId));
     const selectedEligible = selectedGames.filter(({ appId }) => eligible.has(appId));
-    const skipped = selectedGames.length - selectedEligible.length;
     const { visible: pending, ...withheld } = await classifyGames(selectedEligible);
     const notAttempted = selectedGames.length - pending.length;
-    const result = { skipped, withheld, confirmed: 0, failures: [], unverified: 0, verificationError: "" };
+    const result = { skipped: notAttempted, withheld, confirmed: 0, failures: [], unverified: 0, verificationError: "" };
     const confirmedAppIds = [];
     const unexpectedReadbacks = [];
     const unconfirmedAppIds = [];
@@ -40,7 +39,7 @@ export function createFamilyLibrarySync({ readFamilyGames, readStoreState, readS
         confirmedAppIds,
         unexpectedReadbacks,
         unconfirmedAppIds,
-        skipped,
+        skipped: notAttempted,
         countryRestrictedAppIds: withheld.countryRestricted.map(({ appId }) => appId),
         hiddenAppIds: withheld.hidden.map(({ appId }) => appId),
         unknownVisibility: withheld.unknown.map(({ appId, message }) => ({ appId, message })),

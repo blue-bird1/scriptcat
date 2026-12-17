@@ -71,7 +71,7 @@ function classifyStoreItem(item) {
   if (success === STORE_ITEM_ACCESS_DENIED && !visible) {
     return { group: countryRestricted ? "countryRestricted" : "hidden" };
   }
-  return { group: "unknown", message: `Steam 返回的商店状态未识别（success=${success ?? "缺失"}，visible=${visible}）` };
+  return { group: "unknown", message: `Steam 返回的商店状态未识别（success=${success ?? "缺失"}，visible=${visible}，countryRestricted=${countryRestricted}）` };
 }
 
 export async function readStoreVisibility(appIds) {
