@@ -1,17 +1,34 @@
 import { PLAYED_ELSEWHERE_REASON } from "./family-library-sync-api.js";
 
-export function createFamilyLibrarySync({ readFamilyGames, readStoreState, createIgnoreWriter }) {
+export function createFamilyLibrarySync({ readFamilyGames, readStoreState, readStoreVisibility, createIgnoreWriter }) {
   async function readEligibleGames() {
     const [games, store] = await Promise.all([readFamilyGames(), readStoreState()]);
     const excluded = new Set([...store.own, ...store.wish, ...store.ignored.keys()]);
     return games.filter(({ appId }) => !excluded.has(appId));
   }
 
+  async function classifyGames(games) {
+    const groups = { visible: [], countryRestricted: [], hidden: [], unknown: [] };
+    if (!games.length) return groups;
+    const statuses = await readStoreVisibility(games.map(({ appId }) => appId));
+    for (const game of games) {
+      const { group, message } = statuses.get(game.appId);
+      groups[group].push(message ? { ...game, message } : game);
+    }
+    return groups;
+  }
+
+  async function preview() {
+    return classifyGames(await readEligibleGames());
+  }
+
   async function sync(selectedGames, onProgress) {
     const eligible = new Set((await readEligibleGames()).map(({ appId }) => appId));
-    const pending = selectedGames.filter(({ appId }) => eligible.has(appId));
-    const skipped = selectedGames.length - pending.length;
-    const result = { skipped, confirmed: 0, failures: [], unverified: 0, verificationError: "" };
+    const selectedEligible = selectedGames.filter(({ appId }) => eligible.has(appId));
+    const skipped = selectedGames.length - selectedEligible.length;
+    const { visible: pending, ...withheld } = await classifyGames(selectedEligible);
+    const notAttempted = selectedGames.length - pending.length;
+    const result = { skipped, withheld, confirmed: 0, failures: [], unverified: 0, verificationError: "" };
     const confirmedAppIds = [];
     const unexpectedReadbacks = [];
     const unconfirmedAppIds = [];
@@ -24,9 +41,12 @@ export function createFamilyLibrarySync({ readFamilyGames, readStoreState, creat
         unexpectedReadbacks,
         unconfirmedAppIds,
         skipped,
+        countryRestrictedAppIds: withheld.countryRestricted.map(({ appId }) => appId),
+        hiddenAppIds: withheld.hidden.map(({ appId }) => appId),
+        unknownVisibility: withheld.unknown.map(({ appId, message }) => ({ appId, message })),
       };
       if (error) console.error(event, details, error);
-      else if (unexpectedReadbacks.length) console.warn(event, details);
+      else if (unexpectedReadbacks.length || withheld.unknown.length) console.warn(event, details);
       else console.info(event, details);
       return result;
     }
@@ -35,7 +55,7 @@ export function createFamilyLibrarySync({ readFamilyGames, readStoreState, creat
 
     const ignore = createIgnoreWriter();
     const attempts = [];
-    onProgress({ processed: skipped });
+    onProgress({ processed: notAttempted });
     for (const game of pending) {
       let writeError;
       try {
@@ -45,7 +65,7 @@ export function createFamilyLibrarySync({ readFamilyGames, readStoreState, creat
         writeError = error.message;
       }
       attempts.push({ game, writeError });
-      onProgress({ processed: skipped + attempts.length });
+      onProgress({ processed: notAttempted + attempts.length });
     }
 
     onProgress({ verifying: true });
@@ -73,5 +93,5 @@ export function createFamilyLibrarySync({ readFamilyGames, readStoreState, creat
     return complete();
   }
 
-  return { preview: readEligibleGames, sync };
+  return { preview, sync };
 }

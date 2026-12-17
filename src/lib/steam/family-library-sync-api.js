@@ -4,8 +4,13 @@ import {
   encodeFamilyGroupRequest,
   encodeSharedLibraryRequest,
 } from "./family-library-protobuf.js";
+import { decodeStoreBrowseResponse, encodeStoreBrowseRequest } from "./store-browse-protobuf.js";
 
 export const PLAYED_ELSEWHERE_REASON = 2;
+const STORE_BROWSE_BATCH_SIZE = 60;
+const STORE_BROWSE_CONCURRENCY = 4;
+const STORE_ITEM_OK = 1;
+const STORE_ITEM_ACCESS_DENIED = 15;
 
 function readPageConfig(key) {
   const value = document.querySelector("#application_config")?.dataset[key];
@@ -26,9 +31,9 @@ async function request(path, { label, ...options }) {
   return response;
 }
 
-async function requestFamily(method, payload, label) {
+async function requestProtobuf(path, payload, label) {
   const query = new URLSearchParams({ input_protobuf_encoded: payload });
-  const response = await request(`/um/FamilyGroups/${method}/?${query}`, { label });
+  const response = await request(`${path}?${query}`, { label });
   const result = response.headers.get("x-eresult");
   if (result !== "1") throw new Error(`${label}失败（Steam EResult：${result ?? "缺失"}）`);
   return new Uint8Array(await response.arrayBuffer());
@@ -36,10 +41,10 @@ async function requestFamily(method, payload, label) {
 
 export async function readFamilyGames() {
   const steamId = readSteamId();
-  const group = await requestFamily("GetFamilyGroupForUser", encodeFamilyGroupRequest(steamId), "读取 Steam 家庭");
+  const group = await requestProtobuf("/um/FamilyGroups/GetFamilyGroupForUser/", encodeFamilyGroupRequest(steamId), "读取 Steam 家庭");
   const groupId = decodeFamilyGroupId(group);
   if (groupId === 0n) throw new Error("当前账号未加入 Steam 家庭");
-  const library = await requestFamily("GetSharedLibraryApps", encodeSharedLibraryRequest(groupId, steamId), "读取 Steam 家庭库");
+  const library = await requestProtobuf("/um/FamilyGroups/GetSharedLibraryApps/", encodeSharedLibraryRequest(groupId, steamId), "读取 Steam 家庭库");
   return decodeSharedLibrary(library, steamId);
 }
 
@@ -57,6 +62,44 @@ export async function readStoreState() {
     wish: rgWishlist,
     ignored: new Map(Object.entries(rgIgnoredApps).map(([appId, reason]) => [Number(appId), reason])),
   };
+}
+
+function classifyStoreItem(item) {
+  if (!item) return { group: "unknown", message: "Steam 未返回该游戏的商店状态" };
+  const { success, visible, countryRestricted } = item;
+  if (success === STORE_ITEM_OK && visible && !countryRestricted) return { group: "visible" };
+  if (success === STORE_ITEM_ACCESS_DENIED && !visible) {
+    return { group: countryRestricted ? "countryRestricted" : "hidden" };
+  }
+  return { group: "unknown", message: `Steam 返回的商店状态未识别（success=${success ?? "缺失"}，visible=${visible}）` };
+}
+
+export async function readStoreVisibility(appIds) {
+  const language = readPageConfig("config")?.LANGUAGE;
+  const countryCode = readPageConfig("userinfo")?.country_code;
+  if (!language || !countryCode) throw new Error("无法读取 Steam 商店语言或地区，请刷新页面后重新预览");
+
+  const statuses = new Map();
+  let next = 0;
+  async function consume() {
+    while (next < appIds.length) {
+      const batch = appIds.slice(next, next + STORE_BROWSE_BATCH_SIZE);
+      next += STORE_BROWSE_BATCH_SIZE;
+      try {
+        const payload = encodeStoreBrowseRequest(batch, { language, countryCode });
+        const bytes = await requestProtobuf("/um/StoreBrowse/GetItems/", payload, "查询 Steam 商店可见性");
+        const items = decodeStoreBrowseResponse(bytes);
+        for (const appId of batch) statuses.set(appId, classifyStoreItem(items.get(appId)));
+      } catch (error) {
+        console.error("[Steam Family Library Sync] Store visibility batch failed", {
+          timestamp: new Date().toISOString(), appIds: batch,
+        }, error);
+        for (const appId of batch) statuses.set(appId, { group: "unknown", message: error.message });
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(STORE_BROWSE_CONCURRENCY, Math.ceil(appIds.length / STORE_BROWSE_BATCH_SIZE)) }, consume));
+  return statuses;
 }
 
 export function createIgnoreWriter() {
