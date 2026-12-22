@@ -49,17 +49,29 @@
 (function () {
     'use strict';
 
-    async function requestZLibraryJson(url, options) {
+    async function requestZLibraryJson(url, options, context) {
+        const maxRetries = 3;
+        const maxWaitSeconds = 60;
+        let retries = 0;
+        let waitedSeconds = 0;
         while (true) {
             const response = await fetch(url, options);
             if (response.status === 429) {
                 const retryAfter = response.headers.get("Retry-After");
+                const responseBody = await response.text();
                 if (!/^\d+$/.test(retryAfter ?? "")) {
-                    throw new Error(`HTTP 429 without a numeric Retry-After: ${await response.text()}`);
+                    throw new Error(`HTTP 429 without a numeric Retry-After: ${responseBody}`);
                 }
                 const seconds = Number(retryAfter);
-                console.warn({ time: new Date().toISOString(), level: "warn", event: "zlibrary_request_rate_limited", url, status: response.status, retryAfterSeconds: seconds, responseBody: await response.text() });
+                const log = { time: new Date().toISOString(), level: "warn", ...context, url, status: response.status, retryAfterSeconds: seconds, retries, waitedSeconds, responseBody };
+                if (retries >= maxRetries || waitedSeconds + seconds > maxWaitSeconds) {
+                    console.warn({ ...log, event: "zlibrary_request_retry_budget_exhausted" });
+                    throw new Error(translate("booklist_retry_budget_exhausted"));
+                }
+                console.warn({ ...log, event: "zlibrary_request_rate_limited" });
                 send_info_notify("booklist_retry_after", { seconds });
+                retries++;
+                waitedSeconds += seconds;
                 await new Promise(resolve => setTimeout(resolve, seconds * 1000));
                 continue;
             }
@@ -252,6 +264,7 @@
             "添加白名单成功": "Add whitelist success",
             "开始复制书单": "Start copying booklist",
             "booklist_retry_after": "Rate limit reached; retrying in {{seconds}} seconds",
+            "booklist_retry_budget_exhausted": "HTTP 429: Rate limit retry budget reached. Try again later.",
             "booklist_page_error": "Could not load booklist page {{page}}: {{error}}",
             "batch_download_error": "Batch download stopped: {{error}}",
             "start_download_with_title": "Start downloading {{title}}",
@@ -270,6 +283,7 @@
             "skip_downloaded": "skip downloaded book",
             "start download": " start download",
             "download_number_big": "download count too big",
+            "download_number_invalid": "Enter a positive whole number of books to download.",
             "auto_close_notify": "auto close notify",
             "collapse_same_isbn": "Collapse books with same ISBN",
             "enable_cdn_download_redirect": "Enable CDN download redirect",
@@ -298,6 +312,7 @@
             "添加白名单成功": "添加白名单成功",
             "开始复制书单": "开始复制书单",
             "booklist_retry_after": "请求过快，{{seconds}} 秒后重试",
+            "booklist_retry_budget_exhausted": "HTTP 429：已达限流重试上限，请稍后再试。",
             "booklist_page_error": "无法读取书单第 {{page}} 页：{{error}}",
             "batch_download_error": "批量下载已停止：{{error}}",
             "copy booklist": "复制书单",
@@ -309,6 +324,7 @@
             "skip_downloaded": "跳过已下载书籍",
             "start download": "开始下载",
             "download_number_big": "下载数量超过了今日剩余下载次数",
+            "download_number_invalid": "请输入正整数作为下载数量。",
             "auto_close_notify": "自动关闭通知",
             "collapse_same_isbn": "折叠相同isbn书籍",
             "enable_cdn_download_redirect": "启用下载 CDN 重定向",
@@ -705,12 +721,12 @@
         const [, , booklistId, hash] = testUrl.pathname.split("/");
         const pageQuery = new URLSearchParams({ order: "date_savedA", hash });
 
-        async function* booklistPages() {
+        async function* booklistPages(context) {
             let page = 1;
             while (page) {
                 let result;
                 try {
-                    result = await requestZLibraryJson(`/papi/booklist/${booklistId}/get-books/${page}?${pageQuery}`, { method: "POST" });
+                    result = await requestZLibraryJson(`/papi/booklist/${booklistId}/get-books/${page}?${pageQuery}`, { method: "POST" }, { ...context, page });
                 } catch (error) {
                     throw new Error(translate("booklist_page_error", { page, error: error.message }), { cause: error });
                 }
@@ -849,15 +865,18 @@
                                     copyingBooklist = true;
                                     const button = $("#plugin_copy_booklist");
                                     button.addClass("disabled").attr("aria-disabled", "true");
-                                    const context = { sourceBooklistId: booklistId, targetBooklistId: item.id };
+                                    const context = { runId: crypto.randomUUID(), sourceBooklistId: booklistId, targetBooklistId: item.id };
                                     let copied = 0;
+                                    let failedBookId = null;
                                     send_info_notify("开始复制书单");
                                     console.info({ time: new Date().toISOString(), level: "info", event: "booklist_copy_started", ...context });
                                     try {
-                                        for await (const { page, books } of booklistPages()) {
+                                        for await (const { page, books } of booklistPages(context)) {
                                             send_info_notify("start_copy_booklist_page", { page });
                                             for (const { book } of books) {
-                                                await requestZLibraryJson('/papi/booklist/' + item.id + '/add-book/' + book.id);
+                                                failedBookId = book.id;
+                                                await requestZLibraryJson('/papi/booklist/' + item.id + '/add-book/' + book.id, undefined, { ...context, page, bookId: book.id });
+                                                failedBookId = null;
                                                 copied++;
                                             }
                                         }
@@ -865,7 +884,7 @@
                                         console.info({ time: new Date().toISOString(), level: "info", event: "booklist_copy_completed", ...context, copied });
                                     } catch (error) {
                                         send_error_msg("copy_book_to_booklist_error", { error: error.message });
-                                        console.error({ time: new Date().toISOString(), level: "error", event: "booklist_copy_failed", ...context, copied, error });
+                                        console.error({ time: new Date().toISOString(), level: "error", event: "booklist_copy_failed", ...context, copied, failedBookId, error });
                                     } finally {
                                         copyingBooklist = false;
                                         button.removeClass("disabled").removeAttr("aria-disabled");
@@ -942,17 +961,22 @@
 
                     unsafeWindow.startDownload = startDownload
                     async function startDownload() {
-                        let remaining = $("#download_number").val();
-                        if (remaining === undefined || remaining > user_daily_downloaded_count) {
+                        let remaining = document.getElementById("download_number").valueAsNumber;
+                        if (!Number.isInteger(remaining) || remaining < 1) {
+                            send_error_msg("download_number_invalid");
+                            return;
+                        }
+                        if (remaining > user_daily_downloaded_count) {
                             send_error_msg("download_number_big");
                             return;
                         }
 
                         const skip = $("#filter_downloaded").is(":checked");
-                        const context = { booklistId };
+                        const context = { runId: crypto.randomUUID(), booklistId };
+                        let failedBookId = null;
                         console.info({ time: new Date().toISOString(), level: "info", event: "booklist_download_started", ...context, requested: remaining, skipDownloaded: skip });
                         try {
-                            for await (const { books, next } of booklistPages()) {
+                            for await (const { books, next } of booklistPages(context)) {
                                 for (const { book } of books) {
                                     if (remaining <= 0) break;
                                     if (user_daily_downloaded_count <= 0) {
@@ -960,6 +984,7 @@
                                     }
                                     if (skip && ZLibrary.checkIsDownloaded(book.id, book.isbn)) continue;
 
+                                    failedBookId = book.id;
                                     send_info_notify("start_download_with_title", { title: book.title });
                                     user_daily_downloaded_count--;
                                     remaining--;
@@ -969,9 +994,10 @@
                                                 send_info_notify("need set download whitelist");
                                             }
                                             reject(new Error(translate("download_book_error", { error: error.message ?? error.error }), { cause: error }));
-                                        }, (progress) => console.log(progress), () => reject(new Error(translate("下载书籍超时错误"))));
+                                        }, (progress) => console.debug({ time: new Date().toISOString(), level: "debug", event: "booklist_download_progress", ...context, bookId: book.id, progress }), () => reject(new Error(translate("下载书籍超时错误"))));
                                     });
                                     CurrentUser.addDownloadedBook(book.id);
+                                    failedBookId = null;
                                 }
                                 if (remaining <= 0) break;
                                 if (next) await new Promise(resolve => setTimeout(resolve, 1000));
@@ -980,7 +1006,7 @@
                             console.info({ time: new Date().toISOString(), level: "info", event: "booklist_download_completed", ...context, remaining });
                         } catch (error) {
                             send_error_msg("batch_download_error", { error: error.message });
-                            console.error({ time: new Date().toISOString(), level: "error", event: "booklist_download_failed", ...context, remaining, error });
+                            console.error({ time: new Date().toISOString(), level: "error", event: "booklist_download_failed", ...context, remaining, failedBookId, error });
                         }
                     }
 
