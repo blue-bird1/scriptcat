@@ -4,11 +4,13 @@
 
 ## 读取书单
 
-`POST /papi/booklist/{id}/get-books/{page}?order=date_savedA` 返回 `books` 和 `pagination`：
+`POST /papi/booklist/{id}/get-books/{page}` 返回 `books` 和 `pagination`：
 
 - 书籍 ID 位于 `books[].book.id`。
 - 条目顶层的 `readlist_books_id` 标识书单条目，不是书籍 ID。
 - `pagination.next` 是下一页页码或 `false`。
+
+2026-12-22 实测公开书单 627：`POST /papi/booklist/627/get-books/1?order=date_savedA` 返回 HTTP 400，拒绝访问；`POST /papi/booklist/627/get-books/4?order=date_saved&searchQuery=&hash=<hash>` 返回 HTTP 200，响应含 20 条书籍与 `pagination.next=5`。`hash` 取自公开链接 `/booklist/{id}/{hash}/…`。同页对照：保留 `order=date_savedA`，仅增加 `hash`，无请求体且不传 `searchQuery` 时，第 1 页返回 HTTP 200、20 条书籍与 `pagination.next=2`。以上为该日原站实际响应。
 
 `GET /papi/booklist/current-user/{bookId}` 返回当前用户的书单列表。参数为 `0` 时返回全部书单，`readlistBookId` 为 `null`；省略该参数会返回 404。站点组件 `z-booklists-browser` 使用这一带参数的接口。
 
